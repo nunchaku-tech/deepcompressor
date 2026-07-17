@@ -26,6 +26,11 @@ quant:
   enable_extra_wgts: true
   extra_wgts:
     dtype: sint4
+    # Asymmetric int4 for the img_mod/txt_mod modulation linears. PreScale => the stored
+    # .weight.zero is a code-domain offset q0 with dequant (q - q0)*scale, which the nunchaku
+    # adanorm_zero exporter threads through AS-IS (Gate 1 confirmed: convention = pass-through,
+    # not -q0*scale). Scoped to these rkeys only via extra_wgts; QKV/MLP (main wgts) stay as-is.
+    zero_point: PreScale
     group_shapes:
     - - 1
       - 64

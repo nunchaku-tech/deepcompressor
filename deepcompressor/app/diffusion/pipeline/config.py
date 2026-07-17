@@ -6,13 +6,14 @@ import typing as tp
 from dataclasses import dataclass, field
 
 import torch
-from diffusers.pipelines import (
-    AutoPipelineForText2Image,
-    DiffusionPipeline,
-    FluxControlPipeline,
-    FluxFillPipeline,
-    SanaPipeline,
-)
+
+# NOTE: only DiffusionPipeline (a lightweight base) is imported eagerly here. The concrete
+# pipeline classes (AutoPipelineForText2Image / Flux* / Sana*) are imported lazily inside
+# _default_build — importing them at module load forces diffusers to eagerly resolve its
+# full pipeline registry (auto_pipeline), which for newer diffusers pulls in pipelines
+# (krea2, nucleusmoe, ...) that require a newer `transformers` than this env pins. The Qwen
+# path uses a custom builder and never touches _default_build, so it must not pay that cost.
+from diffusers.pipelines import DiffusionPipeline
 from omniconfig import configclass
 from torch import nn
 from transformers import PreTrainedModel, PreTrainedTokenizer, T5EncoderModel
@@ -346,6 +347,15 @@ class DiffusionPipelineConfig:
                 path = "black-forest-labs/FLUX.1-schnell"
             else:
                 raise ValueError(f"Path for {name} is not specified.")
+        # Lazy import (see module-level note): only pay the auto_pipeline registry cost when
+        # actually building a stock (non-custom) pipeline.
+        from diffusers.pipelines import (
+            AutoPipelineForText2Image,
+            FluxControlPipeline,
+            FluxFillPipeline,
+            SanaPipeline,
+        )
+
         if name in ["flux.1-canny-dev", "flux.1-depth-dev"]:
             pipeline = FluxControlPipeline.from_pretrained(path, torch_dtype=dtype)
         elif name == "flux.1-fill-dev":
