@@ -94,16 +94,24 @@ def convert_to_nunchaku_w4x16_adanorm_zero_state_dict(
     scale: torch.Tensor,
     bias: torch.Tensor,
     zero: torch.Tensor | None = None,
+    smooth: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     weight, scale, zero, bias = convert_to_nunchaku_w4x16_linear_weight(
-        weight, scale=scale, zero=zero, bias=bias, adanorm_splits=6
+        weight, scale=scale, zero=zero, bias=bias, adanorm_splits=6, smooth=smooth
     )
     state_dict: dict[str, torch.Tensor] = {}
-    state_dict = {}
     state_dict["qweight"] = weight
     state_dict["wscales"] = scale
     state_dict["wzeros"] = zero
     state_dict["bias"] = bias
+    if smooth is not None:
+        # Clamp near-zero λ values: channels where calibration activation was ≈0 get
+        # λ ≈ 0, which would cause ÷0 explosion at inference (X / λ → ∞). The weight
+        # rows for those channels are already ≈0 (W * λ ≈ 0) so clamping λ to 1 on the
+        # activation side returns ≈0 output — numerically stable and functionally correct.
+        packed_smooth = smooth.clone().cpu().float().clamp(min=1e-3).to(dtype=torch.bfloat16)
+        state_dict["smooth_factor"] = packed_smooth
+        state_dict["smooth_factor_orig"] = packed_smooth.clone()
     return state_dict
 
 
@@ -205,7 +213,9 @@ def convert_to_nunchaku_transformer_block_state_dict(
             print(f"  - Converting {block_name} weights of {candidate_local_names} to {converted_local_name}.")
             update_state_dict(
                 converted,
-                convert_to_nunchaku_w4x16_adanorm_zero_state_dict(weight=weight, scale=scale, bias=bias, zero=zero),
+                convert_to_nunchaku_w4x16_adanorm_zero_state_dict(
+                    weight=weight, scale=scale, bias=bias, zero=zero, smooth=smooth
+                ),
                 prefix=converted_local_name,
             )
         elif convert_map[converted_local_name] == "linear":
@@ -450,6 +460,8 @@ def convert_to_nunchaku_qwenimage_transformer_block_state_dict(
             "mlp_context_fc2": context_down_proj_local_name,
         },
         smooth_name_map={
+            "img_mod.1": "img_mod.1",
+            "txt_mod.1": "txt_mod.1",
             "qkv_proj": "attn.to_q",
             "qkv_proj_context": "attn.add_k_proj",
             "out_proj": "attn.to_out.0",

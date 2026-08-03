@@ -19,8 +19,6 @@ quant:
       - resblock
       - transformer_proj_in
       - transformer_proj_out
-      - transformer_norm
-      - transformer_add_norm
       - down_sample
       - up_sample
   wgts:
@@ -36,7 +34,5 @@ quant:
       - resblock
       - transformer_proj_in
       - transformer_proj_out
-      - transformer_norm
-      - transformer_add_norm
       - down_sample
       - up_sample

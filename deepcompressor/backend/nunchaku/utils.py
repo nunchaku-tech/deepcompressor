@@ -344,12 +344,21 @@ def convert_to_nunchaku_w4x16_linear_weight(
     zero: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     adanorm_splits: int = 1,
+    smooth: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     oc, ic = weight.shape
     assert scale.ndim == 4, "scale tensor should be 4D."
     assert scale.shape[0] == oc
     assert scale.shape[1] == scale.shape[3] == 1
     ng = scale.shape[2]
+    if smooth is not None:
+        # PTQ already absorbed smooth into the BF16 weights stored in model.pt.
+        # scale.pt is calibrated for those already-smoothed weights, so we must NOT
+        # re-apply smooth here. smooth is passed through only to let the caller store
+        # smooth_factor for runtime activation division (X / lambda before the gemv).
+        assert smooth.ndim == 1 and smooth.shape[0] == ic, (
+            f"smooth must be 1D [ic], got {smooth.shape}, expected [{ic}]"
+        )
     if bias is None:
         bias = torch.zeros([oc], dtype=weight.dtype, device=weight.device)
     assert oc % adanorm_splits == 0, "output channel size should be divisible by splits."
