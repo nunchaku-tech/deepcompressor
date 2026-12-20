@@ -93,16 +93,25 @@ def convert_to_nunchaku_w4x16_adanorm_zero_state_dict(
     weight: torch.Tensor,
     scale: torch.Tensor,
     bias: torch.Tensor,
+    zero: torch.Tensor | None = None,
+    smooth: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     weight, scale, zero, bias = convert_to_nunchaku_w4x16_linear_weight(
-        weight, scale=scale, bias=bias, adanorm_splits=6
+        weight, scale=scale, zero=zero, bias=bias, adanorm_splits=6, smooth=smooth
     )
     state_dict: dict[str, torch.Tensor] = {}
-    state_dict = {}
     state_dict["qweight"] = weight
     state_dict["wscales"] = scale
     state_dict["wzeros"] = zero
     state_dict["bias"] = bias
+    if smooth is not None:
+        # Clamp near-zero λ values: channels where calibration activation was ≈0 get
+        # λ ≈ 0, which would cause ÷0 explosion at inference (X / λ → ∞). The weight
+        # rows for those channels are already ≈0 (W * λ ≈ 0) so clamping λ to 1 on the
+        # activation side returns ≈0 output — numerically stable and functionally correct.
+        packed_smooth = smooth.clone().cpu().float().clamp(min=1e-3).to(dtype=torch.bfloat16)
+        state_dict["smooth_factor"] = packed_smooth
+        state_dict["smooth_factor_orig"] = packed_smooth.clone()
     return state_dict
 
 
@@ -143,6 +152,7 @@ def convert_to_nunchaku_transformer_block_state_dict(
         bias = [candidates.get(f"{candidate_name}.bias", None) for candidate_name in candidate_names]
         scale = [scale_dict.get(f"{candidate_name}.weight.scale.0", None) for candidate_name in candidate_names]
         subscale = [scale_dict.get(f"{candidate_name}.weight.scale.1", None) for candidate_name in candidate_names]
+        zero = [scale_dict.get(f"{candidate_name}.weight.zero", None) for candidate_name in candidate_names]
         if len(weight) > 1:
             bias = None if all(b is None for b in bias) else torch.concat(bias, dim=0)
             if all(s is None for s in scale):
@@ -159,10 +169,27 @@ def convert_to_nunchaku_transformer_block_state_dict(
                     )
                 else:
                     scale = torch.concat(scale, dim=0)
+            # Mirror scale for the per-group zero-point: a scalar (symmetric) zero broadcasts to
+            # [oc] per candidate before concat, exactly like the per-tensor->per-channel scale case;
+            # a per-group zero (shape [oc,1,ng,1], asymmetric) concatenates along the oc dim.
+            if all(z is None for z in zero):
+                zero = None
+            else:
+                if zero[0].numel() == 1:
+                    assert all(z.numel() == 1 for z in zero)
+                    zero = torch.concat(
+                        [
+                            z.view(-1).expand(weight[i].shape[0]).reshape(weight[i].shape[0], 1, 1, 1)
+                            for i, z in enumerate(zero)
+                        ],
+                        dim=0,
+                    )
+                else:
+                    zero = torch.concat(zero, dim=0)
             subscale = None if all(s is None for s in subscale) else torch.concat(subscale, dim=0)
             weight = torch.concat(weight, dim=0)
         else:
-            weight, bias, scale, subscale = weight[0], bias[0], scale[0], subscale[0]
+            weight, bias, scale, subscale, zero = weight[0], bias[0], scale[0], subscale[0], zero[0]
         smooth = smooth_dict.get(f"{block_name}.{smooth_name_map.get(converted_local_name, '')}", None)
         branch = branch_dict.get(f"{block_name}.{branch_name_map.get(converted_local_name, '')}", None)
         if branch is not None:
@@ -186,7 +213,9 @@ def convert_to_nunchaku_transformer_block_state_dict(
             print(f"  - Converting {block_name} weights of {candidate_local_names} to {converted_local_name}.")
             update_state_dict(
                 converted,
-                convert_to_nunchaku_w4x16_adanorm_zero_state_dict(weight=weight, scale=scale, bias=bias),
+                convert_to_nunchaku_w4x16_adanorm_zero_state_dict(
+                    weight=weight, scale=scale, bias=bias, zero=zero, smooth=smooth
+                ),
                 prefix=converted_local_name,
             )
         elif convert_map[converted_local_name] == "linear":
@@ -380,6 +409,182 @@ def convert_to_nunchaku_flux_state_dicts(
     return converted, other
 
 
+def convert_to_nunchaku_qwenimage_transformer_block_state_dict(
+    state_dict: dict[str, torch.Tensor],
+    scale_dict: dict[str, torch.Tensor],
+    smooth_dict: dict[str, torch.Tensor],
+    branch_dict: dict[str, torch.Tensor],
+    block_name: str,
+    float_point: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Convert one Qwen-Image(-Edit) dual-stream transformer block to the Nunchaku layout.
+
+    Qwen's ``QwenImageTransformerBlock`` mirrors Flux's double-stream block, so the core
+    engine (``convert_to_nunchaku_transformer_block_state_dict``) is reused unchanged — only
+    the four diffusers-side name maps differ. Key differences vs Flux:
+      - modulation is ``img_mod.1`` / ``txt_mod.1`` (Sequential index 1), quantized W4A16 via
+        the ``adanorm_zero`` (splits=6) path — analogous to Flux's ``norm1.linear``;
+      - FFN is ``img_mlp`` / ``txt_mlp`` (``net.0.proj`` up, ``net.2`` down);
+      - ``smooth_name_map["out_proj_context"]`` points at ``attn.to_out.0`` (verified against
+        the reference weights: ``to_add_out.smooth_factor == to_out.0.smooth_factor``).
+    """
+    down_proj_local_name = "img_mlp.net.2.linear"
+    if f"{block_name}.{down_proj_local_name}.weight" not in state_dict:
+        down_proj_local_name = "img_mlp.net.2"
+        assert f"{block_name}.{down_proj_local_name}.weight" in state_dict
+    context_down_proj_local_name = "txt_mlp.net.2.linear"
+    if f"{block_name}.{context_down_proj_local_name}.weight" not in state_dict:
+        context_down_proj_local_name = "txt_mlp.net.2"
+        assert f"{block_name}.{context_down_proj_local_name}.weight" in state_dict
+
+    converted = convert_to_nunchaku_transformer_block_state_dict(
+        state_dict=state_dict,
+        scale_dict=scale_dict,
+        smooth_dict=smooth_dict,
+        branch_dict=branch_dict,
+        block_name=block_name,
+        local_name_map={
+            "img_mod.1": "img_mod.1",
+            "txt_mod.1": "txt_mod.1",
+            "qkv_proj": ["attn.to_q", "attn.to_k", "attn.to_v"],
+            "qkv_proj_context": ["attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"],
+            "norm_q": "attn.norm_q",
+            "norm_k": "attn.norm_k",
+            "norm_added_q": "attn.norm_added_q",
+            "norm_added_k": "attn.norm_added_k",
+            "out_proj": "attn.to_out.0",
+            "out_proj_context": "attn.to_add_out",
+            "mlp_fc1": "img_mlp.net.0.proj",
+            "mlp_fc2": down_proj_local_name,
+            "mlp_context_fc1": "txt_mlp.net.0.proj",
+            "mlp_context_fc2": context_down_proj_local_name,
+        },
+        smooth_name_map={
+            "img_mod.1": "img_mod.1",
+            "txt_mod.1": "txt_mod.1",
+            "qkv_proj": "attn.to_q",
+            "qkv_proj_context": "attn.add_k_proj",
+            "out_proj": "attn.to_out.0",
+            "out_proj_context": "attn.to_out.0",
+            "mlp_fc1": "img_mlp.net.0.proj",
+            "mlp_fc2": down_proj_local_name,
+            "mlp_context_fc1": "txt_mlp.net.0.proj",
+            "mlp_context_fc2": context_down_proj_local_name,
+        },
+        branch_name_map={
+            "qkv_proj": "attn.to_q",
+            "qkv_proj_context": "attn.add_k_proj",
+            "out_proj": "attn.to_out.0",
+            "out_proj_context": "attn.to_add_out",
+            "mlp_fc1": "img_mlp.net.0.proj",
+            "mlp_fc2": down_proj_local_name,
+            "mlp_context_fc1": "txt_mlp.net.0.proj",
+            "mlp_context_fc2": context_down_proj_local_name,
+        },
+        convert_map={
+            "img_mod.1": "adanorm_zero",
+            "txt_mod.1": "adanorm_zero",
+            "qkv_proj": "linear",
+            "qkv_proj_context": "linear",
+            "out_proj": "linear",
+            "out_proj_context": "linear",
+            "mlp_fc1": "linear",
+            "mlp_fc2": "linear",
+            "mlp_context_fc1": "linear",
+            "mlp_context_fc2": "linear",
+        },
+        float_point=float_point,
+    )
+
+    # Rename deepcompressor-internal local names to the exact Nunchaku module names the
+    # NunchakuQwenImageTransformer2DModel loader expects (SVDQW4A4Linear/AWQW4A16Linear
+    # attribute paths). The core engine emits generic names (qkv_proj, out_proj, mlp_fc*,
+    # .smooth/.smooth_orig/.lora_down/.lora_up); the runtime wants attn.to_qkv, attn.to_out.0,
+    # img_mlp.net.0.proj, .smooth_factor/.smooth_factor_orig/.proj_down/.proj_up.
+    prefix_rename = {
+        "qkv_proj": "attn.to_qkv",
+        "qkv_proj_context": "attn.add_qkv_proj",
+        "out_proj": "attn.to_out.0",
+        "out_proj_context": "attn.to_add_out",
+        "mlp_fc1": "img_mlp.net.0.proj",
+        "mlp_fc2": "img_mlp.net.2",
+        "mlp_context_fc1": "txt_mlp.net.0.proj",
+        "mlp_context_fc2": "txt_mlp.net.2",
+        "norm_q": "attn.norm_q",
+        "norm_k": "attn.norm_k",
+        "norm_added_q": "attn.norm_added_q",
+        "norm_added_k": "attn.norm_added_k",
+        "img_mod.1": "img_mod.1",
+        "txt_mod.1": "txt_mod.1",
+    }
+    # order matters: longer suffixes first so ".smooth_orig" is not shadowed by ".smooth"
+    suffix_rename = [
+        (".smooth_factor_orig", ".smooth_factor_orig"),  # already-correct passthrough guards
+        (".smooth_orig", ".smooth_factor_orig"),
+        (".smooth", ".smooth_factor"),
+        (".lora_down", ".proj_down"),
+        (".lora_up", ".proj_up"),
+    ]
+
+    def _rename(key: str) -> str:
+        # split into (local_prefix, suffix) at the boundary matching a known prefix
+        for pfx in sorted(prefix_rename, key=len, reverse=True):
+            if key == pfx or key.startswith(pfx + "."):
+                rest = key[len(pfx):]  # includes leading "." or ""
+                new_pfx = prefix_rename[pfx]
+                for old_sfx, new_sfx in suffix_rename:
+                    if rest.endswith(old_sfx):
+                        rest = rest[: -len(old_sfx)] + new_sfx
+                        break
+                return new_pfx + rest
+        return key
+
+    renamed = {}
+    for k, v in converted.items():
+        nk = _rename(k)
+        assert nk not in renamed, f"rename collision: {k} -> {nk}"
+        renamed[nk] = v
+    return renamed
+
+
+def convert_to_nunchaku_qwenimage_state_dicts(
+    state_dict: dict[str, torch.Tensor],
+    scale_dict: dict[str, torch.Tensor],
+    smooth_dict: dict[str, torch.Tensor],
+    branch_dict: dict[str, torch.Tensor],
+    float_point: bool = False,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Dispatch every Qwen transformer block to the block converter.
+
+    Unlike Flux, Qwen-Image has only ONE block type (prefix ``transformer_blocks.``); there
+    are no ``single_transformer_blocks``, so there is a single converter branch.
+    """
+    block_names: set[str] = set()
+    other: dict[str, torch.Tensor] = {}
+    for param_name in state_dict.keys():
+        if param_name.startswith("transformer_blocks."):
+            block_names.add(".".join(param_name.split(".")[:2]))
+        else:
+            other[param_name] = state_dict[param_name]
+    block_names = sorted(block_names, key=lambda x: int(x.split(".")[-1]))
+    print(f"Converting {len(block_names)} transformer blocks...")
+    converted: dict[str, torch.Tensor] = {}
+    for block_name in block_names:
+        update_state_dict(
+            converted,
+            convert_to_nunchaku_qwenimage_transformer_block_state_dict(
+                state_dict=state_dict,
+                scale_dict=scale_dict,
+                smooth_dict=smooth_dict,
+                branch_dict=branch_dict,
+                block_name=block_name,
+                float_point=float_point,
+            ),
+            prefix=block_name,
+        )
+    return converted, other
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--quant-path", type=str, required=True, help="path to the quantization checkpoint directory.")
@@ -390,13 +595,11 @@ if __name__ == "__main__":
     if not args.output_root:
         args.output_root = args.quant_path
     if args.model_name is None:
-        assert args.model_path is not None, "model name or path is required."
-        model_name = args.model_path.rstrip(os.sep).split(os.sep)[-1]
+        model_name = args.quant_path.rstrip(os.sep).split(os.sep)[-1]
         print(f"Model name not provided, using {model_name} as the model name.")
     else:
         model_name = args.model_name
     assert model_name, "Model name must be provided."
-    assert "flux" in model_name.lower(), "Only Flux models are supported."
     state_dict_path = os.path.join(args.quant_path, "model.pt")
     scale_dict_path = os.path.join(args.quant_path, "scale.pt")
     smooth_dict_path = os.path.join(args.quant_path, "smooth.pt")
@@ -406,13 +609,31 @@ if __name__ == "__main__":
     scale_dict = torch.load(scale_dict_path, map_location="cpu")
     smooth_dict = torch.load(smooth_dict_path, map_location=map_location) if os.path.exists(smooth_dict_path) else {}
     branch_dict = torch.load(branch_dict_path, map_location=map_location) if os.path.exists(branch_dict_path) else {}
-    converted_state_dict, other_state_dict = convert_to_nunchaku_flux_state_dicts(
-        state_dict=state_dict,
-        scale_dict=scale_dict,
-        smooth_dict=smooth_dict,
-        branch_dict=branch_dict,
-        float_point=args.float_point,
-    )
+    if "qwen" in model_name.lower():
+        # Qwen uses ada_norm_zero (no preceding LayerNorm), so SmoothQuant does NOT fuse the
+        # out-projection smooth into a norm — the reference ships real to_out.0/to_add_out
+        # smooth_factor values. PTQ's smooth.pt does not carry a 'proj.fuse_when_possible'
+        # flag, and the engine defaults it to True (which would reset smooth_factor to ones).
+        # Force False so smooth_factor is preserved (matches the reference).
+        smooth_dict["proj.fuse_when_possible"] = False
+    if "flux" in model_name.lower():
+        converted_state_dict, other_state_dict = convert_to_nunchaku_flux_state_dicts(
+            state_dict=state_dict,
+            scale_dict=scale_dict,
+            smooth_dict=smooth_dict,
+            branch_dict=branch_dict,
+            float_point=args.float_point,
+        )
+    elif "qwen" in model_name.lower():
+        converted_state_dict, other_state_dict = convert_to_nunchaku_qwenimage_state_dicts(
+            state_dict=state_dict,
+            scale_dict=scale_dict,
+            smooth_dict=smooth_dict,
+            branch_dict=branch_dict,
+            float_point=args.float_point,
+        )
+    else:
+        raise ValueError(f"Unsupported model: {model_name!r} (expected 'flux' or 'qwen' in the name).")
     output_dirpath = os.path.join(args.output_root, model_name)
     os.makedirs(output_dirpath, exist_ok=True)
     safetensors.torch.save_file(converted_state_dict, os.path.join(output_dirpath, "transformer_blocks.safetensors"))

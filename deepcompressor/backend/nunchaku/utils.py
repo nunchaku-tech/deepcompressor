@@ -344,25 +344,51 @@ def convert_to_nunchaku_w4x16_linear_weight(
     zero: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     adanorm_splits: int = 1,
+    smooth: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     oc, ic = weight.shape
     assert scale.ndim == 4, "scale tensor should be 4D."
     assert scale.shape[0] == oc
     assert scale.shape[1] == scale.shape[3] == 1
     ng = scale.shape[2]
+    if smooth is not None:
+        # PTQ already absorbed smooth into the BF16 weights stored in model.pt.
+        # scale.pt is calibrated for those already-smoothed weights, so we must NOT
+        # re-apply smooth here. smooth is passed through only to let the caller store
+        # smooth_factor for runtime activation division (X / lambda before the gemv).
+        assert smooth.ndim == 1 and smooth.shape[0] == ic, (
+            f"smooth must be 1D [ic], got {smooth.shape}, expected [{ic}]"
+        )
     if bias is None:
         bias = torch.zeros([oc], dtype=weight.dtype, device=weight.device)
     assert oc % adanorm_splits == 0, "output channel size should be divisible by splits."
     if adanorm_splits > 1:
         weight = weight.view(adanorm_splits, oc // adanorm_splits, ic).transpose(0, 1).reshape(oc, ic)
         scale = scale.view(adanorm_splits, oc // adanorm_splits, ng).transpose(0, 1).reshape(oc, 1, ng, 1)
+        # A real per-group zero-point ([oc,1,ng,1]) must ride the SAME output-channel split-transpose
+        # as scale, or its groups misalign with the reordered weight rows (the packer pairs zero row i
+        # with weight row i). A scalar/None zero needs no reorder (the default is built post-reorder).
+        if zero is not None and zero.ndim == 4:
+            zero = zero.view(adanorm_splits, oc // adanorm_splits, ng).transpose(0, 1).reshape(oc, 1, ng, 1)
         bias = bias.reshape(adanorm_splits, oc // adanorm_splits).transpose(0, 1)
         delta = [0] * adanorm_splits
         delta[1] = delta[-2] = 1
         bias = bias.add_(torch.tensor(delta, dtype=bias.dtype, device=bias.device))
         bias = bias.reshape(oc)
+    if zero is None:
+        # No PTQ zero threaded: degenerate symmetric quant. The tinychat packer works in the
+        # UNSIGNED int4 frame (codes in [0,15]); its symmetric midpoint is 7.
+        zero = torch.full_like(scale, 7)
+    else:
+        # DeepCompressor stores the zero-point in the SIGNED int4 code frame (dtype sint4, codes in
+        # [-8,7]): its PreScale dequant is W = (q_signed - zero)*scale. The packer instead encodes in
+        # the UNSIGNED frame code = q_signed + 8 in [0,15], with kernel dequant W = (code - zero_pkr)*
+        # scale. Equating the two gives zero_pkr = zero + 8 (= zero - qmin, qmin = -(2^(bits-1)) = -8).
+        # Verified empirically (gate1b_real_zero_convention.py: only zero+8 yields in-range codes at
+        # the bf16 floor) and against the 2509 reference wzeros range [-1.79,-0.009].
+        zero = zero + 8
     weight, scale, zero = convert_to_tinychat_w4x16y16_linear_weight(
-        weight=weight, scale=scale, zero=torch.full_like(scale, 7) if zero is None else zero, zero_pre_scaled=True
+        weight=weight, scale=scale, zero=zero, zero_pre_scaled=True
     )
     weight = weight.view(torch.int32)
     return weight, scale, zero, bias

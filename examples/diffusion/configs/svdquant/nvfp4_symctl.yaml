@@ -1,0 +1,44 @@
+quant:
+  wgts:
+    dtype: sfp4_e2m1_all
+    group_shapes:
+    - - -1
+      - -1
+    - - 1
+      - 16
+      - 1
+      - 1
+      - 1
+    scale_dtypes:
+    - null
+    - sfp8_e4m3_nan
+  ipts:
+    static: false
+    dtype: sfp4_e2m1_all
+    group_shapes:
+    - - 1
+      - 16
+      - 1
+      - 1
+      - 1
+    scale_dtypes:
+    - sfp8_e4m3_nan
+  enable_extra_wgts: true
+  extra_wgts:
+    dtype: sint4
+    # Asymmetric int4 for the img_mod/txt_mod modulation linears. PreScale => the stored
+    # .weight.zero is a code-domain offset q0 with dequant (q - q0)*scale, which the nunchaku
+    # adanorm_zero exporter threads through AS-IS (Gate 1 confirmed: convention = pass-through,
+    # not -q0*scale). Scoped to these rkeys only via extra_wgts; QKV/MLP (main wgts) stay as-is.
+    zero_point: null
+    group_shapes:
+    - - 1
+      - 64
+      - 1
+      - 1
+      - 1
+    scale_dtypes:
+    - null
+    includes:
+    - transformer_norm
+    - transformer_add_norm

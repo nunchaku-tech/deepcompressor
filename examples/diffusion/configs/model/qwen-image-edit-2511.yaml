@@ -1,0 +1,52 @@
+pipeline:
+  name: qwen-image-edit-2511
+  # Base BF16 model. `path` is the only reliably-parsed model field (omniconfig silently
+  # drops unknown keys). patch_deepcompressor._build_qwen_pipeline reads config.path and
+  # loads the Lightning LoRA from a local constant path (see the patch).
+  path: /mnt/checkpoints/hf_cache/hub/models--Qwen--Qwen-Image-Edit-2511/snapshots/6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9
+  dtype: torch.bfloat16
+  device: cuda
+eval:
+  # 4-step Lightning schedule, cfg=1.0 → single guidance pass.
+  num_steps: 4
+  guidance_scale: 1.0
+  protocol: flow4-g1.0
+quant:
+  calib:
+    data: qdiff
+    # Directory of collected calibration caches (*.pt), produced by the Qwen-edit
+    # multi-image collector (mirrors calib1-old-script.py output format).
+    path: /mnt/checkpoints/REPO/deepcompressor/datasets/qwen-image-edit-2511/calib
+    num_samples: 1
+    num_workers: 4
+    batch_size: 1
+  wgts:
+    # Skip embeddings, final norm/proj, and the RMSNorm layers (copied through unquantized).
+    # transformer_norm / transformer_add_norm are the img_mod / txt_mod modulation linears;
+    # they are NOT skipped here — they are routed to INT4 via nvfp4.yaml extra_wgts.includes.
+    skips:
+    - input_embed
+    - text_embed
+    - time_embed
+    - output_embed
+    calib_range:
+      element_batch_size: 64
+      sample_batch_size: 4
+      element_size: 512
+      sample_size: -1
+    low_rank:
+      sample_batch_size: 4
+      sample_size: -1
+  ipts:
+    skips:
+    - input_embed
+    - text_embed
+    - time_embed
+    - output_embed
+    - transformer_norm
+    - transformer_add_norm
+    calib_range:
+      element_batch_size: 64
+      sample_batch_size: 4
+      element_size: 512
+      sample_size: -1
